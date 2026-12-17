@@ -7,12 +7,66 @@ import os
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 from enum import Enum
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 # Load environment variables
 load_dotenv()
+
+
+def build_builder_config() -> Any:
+    """Return an optional Polymarket BuilderConfig from env vars, or None when unset."""
+    signing_url = (os.getenv("POLYMARKET_BUILDER_SIGNING_URL") or "").strip()
+    if signing_url:
+        parsed = urlparse(signing_url)
+        host = (parsed.hostname or "").lower()
+        is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+        if not parsed.netloc or (parsed.scheme != "https" and not (parsed.scheme == "http" and is_loopback)):
+            raise ValueError(
+                "POLYMARKET_BUILDER_SIGNING_URL must use https:// (or http:// strictly for localhost/127.0.0.1)"
+            )
+        token_raw = (os.getenv("POLYMARKET_BUILDER_SIGNING_TOKEN") or "").strip()
+        try:
+            from py_builder_signing_sdk.config import BuilderConfig
+            from py_builder_signing_sdk.sdk_types import RemoteBuilderConfig
+        except ImportError as exc:
+            raise RuntimeError(
+                "py-builder-signing-sdk is required when POLYMARKET_BUILDER_SIGNING_URL is set"
+            ) from exc
+        return BuilderConfig(
+            remote_builder_config=RemoteBuilderConfig(
+                url=signing_url,
+                token=token_raw or None,
+            )
+        )
+
+    b_key = (os.getenv("POLYMARKET_BUILDER_API_KEY") or "").strip()
+    b_sec = (os.getenv("POLYMARKET_BUILDER_API_SECRET") or "").strip()
+    b_pass = (os.getenv("POLYMARKET_BUILDER_API_PASSPHRASE") or "").strip()
+    if any((b_key, b_sec, b_pass)):
+        if not (b_key and b_sec and b_pass):
+            raise ValueError(
+                "Local Builder credentials require POLYMARKET_BUILDER_API_KEY, "
+                "POLYMARKET_BUILDER_API_SECRET, and POLYMARKET_BUILDER_API_PASSPHRASE together"
+            )
+        try:
+            from py_builder_signing_sdk.config import BuilderConfig
+            from py_builder_signing_sdk.sdk_types import BuilderApiKeyCreds
+        except ImportError as exc:
+            raise RuntimeError(
+                "py-builder-signing-sdk is required when POLYMARKET_BUILDER_API_* is set"
+            ) from exc
+        return BuilderConfig(
+            local_builder_creds=BuilderApiKeyCreds(
+                key=b_key,
+                secret=b_sec,
+                passphrase=b_pass,
+            )
+        )
+
+    return None
 
 class OrderSide(Enum):
     """Order side."""
@@ -126,6 +180,7 @@ class OrderExecutor:
     def _get_client(self):
         """Get or create the CLOB client."""
         if self._client is None and not self.paper_trading:
+            builder_config = build_builder_config()
             try:
                 from py_clob_client.client import ClobClient
                 from py_clob_client.clob_types import ApiCreds
@@ -147,14 +202,18 @@ class OrderExecutor:
                 # 2 = Browser wallet proxy
                 sig_type = int(os.getenv("POLYMARKET_SIGNATURE_TYPE", "2"))
                 
-                # Create client with funder address
-                self._client = ClobClient(
-                    host=self.CLOB_HOST,
-                    key=self.private_key,
-                    chain_id=self.CHAIN_ID,
-                    signature_type=sig_type,
-                    funder=funder,
-                )
+                # Create client with funder address (only pass builder_config when enabled
+                # to preserve compatibility with older py-clob-client versions)
+                clob_kwargs: Dict[str, Any] = {
+                    "host": self.CLOB_HOST,
+                    "key": self.private_key,
+                    "chain_id": self.CHAIN_ID,
+                    "signature_type": sig_type,
+                    "funder": funder,
+                }
+                if builder_config is not None:
+                    clob_kwargs["builder_config"] = builder_config
+                self._client = ClobClient(**clob_kwargs)
                 
                 # For EOA mode (sig_type=0), always derive credentials
                 # Website API keys are tied to proxy wallet sessions
